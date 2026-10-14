@@ -1,0 +1,1137 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Home lab mirror - 8 Rocky 9 hosts (monitoring, k3s, gateway+CI, vuln lab, MCP,
+  2 general, utility), 5 Ubuntu 24.04 arm64 "Pis" (rasp5 + 4-node microk8s HA),
+  and a Windows RDP jump box. Lab subnet 10.0.1.0/24 keeps each host's home-lab last
+  octet (192.168.1.98 -> 10.0.1.98). The only inbound path is RDP from AdminCidr to the
+  jump box (plus SSM Session Manager); the Linux hosts accept traffic from inside the lab only.
+
+# Deploy (template is >51KB, so it must go via S3):
+#   aws cloudformation deploy --template-file homelab.yaml --stack-name homelab \
+#     --s3-bucket <any-bucket-you-own> --capabilities CAPABILITY_IAM \
+#     --parameter-overrides AdminCidr=<your-ip>/32 KeyName=<keypair> RockyAmiId=<ami>
+# Find a Rocky 9 x86_64 AMI for your region (owner = Rocky Enterprise Software Foundation):
+#   aws ec2 describe-images --owners 792107900819 \
+#     --filters 'Name=name,Values=Rocky-9-EC2-Base-9.*x86_64*' \
+#     --query 'sort_by(Images,&CreationDate)[-1].[ImageId,Name]'
+# Bootstrap logs on every Linux host: /var/log/lab-bootstrap.log
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: Access}
+        Parameters: [AdminCidr, KeyName]
+      - Label: {default: Images}
+        Parameters: [RockyAmiId, UbuntuArmAmiId, WindowsAmiId]
+      - Label: {default: Sizing}
+        Parameters: [LargeType, SmallType, VulnLabType, ArmType, WindowsType]
+      - Label: {default: Optional parts}
+        Parameters: [DeployPis, LabDomain, NodeExporterVersion]
+
+Parameters:
+  AdminCidr:
+    Type: String
+    Description: Your public IP as a /32 (or small CIDR). Only RDP to the jump box is open, and only from here.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$'
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: EC2 key pair. Installed for user mcropsey on every Linux host; also decrypts the jump box Administrator password.
+  RockyAmiId:
+    Type: AWS::EC2::Image::Id
+    Description: Rocky Linux 9 x86_64 AMI for this region (see the describe-images command at the top of the template).
+  UbuntuArmAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
+  WindowsAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-windows-latest/Windows_Server-2025-English-Full-Base
+  LargeType:
+    Type: String
+    Default: t3.large
+    Description: hv-rocky-linux-1 (monitoring) and -3 (gateway + CI) - the 7-8 GB hosts at home
+  SmallType:
+    Type: String
+    Default: t3.medium
+    Description: hv-rocky-linux-2/5/6/7 and utility - the 3-4 GB hosts at home
+  VulnLabType:
+    Type: String
+    Default: t3.xlarge
+    Description: hv-rocky-linux-4 runs crAPI + juice-shop + DVGA + LiteLLM + SearXNG; 16 GB keeps it comfortable
+  ArmType:
+    Type: String
+    Default: t4g.large
+    Description: Graviton stand-in for the 8 GB Raspberry Pi 5s (same aarch64 + Ubuntu 24.04)
+  WindowsType:
+    Type: String
+    Default: t3.large
+  DeployPis:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: rasp5 + rk1-rk4 (microk8s HA)
+  LabDomain:
+    Type: String
+    Default: lab.example.com
+  NodeExporterVersion:
+    Type: String
+    Default: 1.12.1
+
+Rules:
+  AdminCidrNotOpen:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref AdminCidr, "0.0.0.0/0"]]
+        AssertDescription: >-
+          AdminCidr cannot be 0.0.0.0/0 - it opens RDP on the jump box, which sits on a
+          network full of intentionally vulnerable apps (crAPI, juice-shop, DVGA, VAmPI).
+
+Conditions:
+  Pis: !Equals [!Ref DeployPis, "true"]
+
+Resources:
+  # ---------------------------------------------------------------- network
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-vpc"}]
+  Igw:
+    Type: AWS::EC2::InternetGateway
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+  LabSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true   # egress without a NAT gateway; LabSg admits nothing from outside
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-lab"}]
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: {RouteTableId: !Ref RouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
+  SubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref LabSubnet, RouteTableId: !Ref RouteTable}
+
+  LabSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Lab hosts - all traffic between members, nothing from outside
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-lab"}]
+  LabSgSelf:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties: {GroupId: !Ref LabSg, IpProtocol: "-1", SourceSecurityGroupId: !Ref LabSg, Description: intra-lab}
+  RdpSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Jump box - RDP from AdminCidr
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 3389, ToPort: 3389, CidrIp: !Ref AdminCidr, Description: rdp}
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-rdp"}]
+
+  # ---------------------------------------------------------------- IAM + overlay bucket
+  # Anything that can't be rebuilt from public images (vnotes, MCP servers, ai-sim,
+  # Grafana dashboards, Kong/LiteLLM config, Noname sensor...) goes in
+  #   s3://<OverlayBucket>/<hostname>/   with an optional bootstrap.sh at the top.
+  # Each host syncs its folder to /opt/lab/overlay and runs bootstrap.sh at first boot;
+  # rerun any time with:  sudo lab-overlay
+  OverlayBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+  LabRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"]
+      Policies:
+        - PolicyName: overlay-read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: s3:ListBucket, Resource: !GetAtt OverlayBucket.Arn}
+              - {Effect: Allow, Action: s3:GetObject, Resource: !Sub "${OverlayBucket.Arn}/*"}
+  LabProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref LabRole]}
+
+  # ---------------------------------------------------------------- DNS
+  LabZone:
+    Type: AWS::Route53::HostedZone
+    Properties:
+      Name: !Ref LabDomain
+      VPCs: [{VPCId: !Ref Vpc, VPCRegion: !Ref AWS::Region}]
+  LabRecords:
+    Type: AWS::Route53::RecordSetGroup
+    Properties:
+      HostedZoneId: !Ref LabZone
+      RecordSets:
+        - {Name: !Sub "hv-rocky-linux-1.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.98]}
+        - {Name: !Sub "hv-rocky-linux-2.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.99]}
+        - {Name: !Sub "hv-rocky-linux-3.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.100]}
+        - {Name: !Sub "hv-rocky-linux-4.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.101]}
+        - {Name: !Sub "hv-rocky-linux-5.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.102]}
+        - {Name: !Sub "hv-rocky-linux-6.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.103]}
+        - {Name: !Sub "hv-rocky-linux-7.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.104]}
+        - {Name: !Sub "utility.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.105]}
+        - {Name: !Sub "rasp5.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.85]}
+        - {Name: !Sub "rk1.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.75]}
+        - {Name: !Sub "rk2.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.76]}
+        - {Name: !Sub "rk3.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.77]}
+        - {Name: !Sub "rk4.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.78]}
+        - {Name: !Sub "jumpbox.${LabDomain}", Type: A, TTL: "300", ResourceRecords: [10.0.1.10]}
+
+  # ================================================================ utility (.105)
+  # Boots first in practice and serves /lab/{agent.sh,hosts,*.alloy} over HTTP; every
+  # other Linux host polls for agent.sh, so no DependsOn ordering is needed.
+  Utility:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref RockyAmiId
+      InstanceType: !Ref SmallType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.105
+      SecurityGroupIds: [!Ref LabSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 70, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: utility}, {Key: lab-role, Value: "utility services (dns/nfs/ntp/http)"}]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+          set -x
+          systemctl disable --now firewalld 2>/dev/null
+          dnf -y install httpd nfs-utils dnsmasq chrony
+          mkdir -p /var/www/html/lab
+
+          cat > /var/www/html/lab/hosts <<'EOF'
+          # lab hosts
+          10.0.1.98  hv-rocky-linux-1 hv-rocky-linux-1.${LabDomain}
+          10.0.1.99  hv-rocky-linux-2 hv-rocky-linux-2.${LabDomain}
+          10.0.1.100 hv-rocky-linux-3 hv-rocky-linux-3.${LabDomain}
+          10.0.1.101 hv-rocky-linux-4 hv-rocky-linux-4.${LabDomain}
+          10.0.1.102 hv-rocky-linux-5 hv-rocky-linux-5.${LabDomain}
+          10.0.1.103 hv-rocky-linux-6 hv-rocky-linux-6.${LabDomain}
+          10.0.1.104 hv-rocky-linux-7 hv-rocky-linux-7.${LabDomain}
+          10.0.1.105 utility utility.${LabDomain}
+          10.0.1.85  rasp5 rasp5.${LabDomain}
+          10.0.1.75  rk1 rk1.${LabDomain}
+          10.0.1.76  rk2 rk2.${LabDomain}
+          10.0.1.77  rk3 rk3.${LabDomain}
+          10.0.1.78  rk4 rk4.${LabDomain}
+          10.0.1.10  jumpbox jumpbox.${LabDomain}
+          EOF
+
+          # ---- agent.sh: base setup every Linux host runs.  usage: agent.sh <hostname> [docker] [podman]
+          cat > /var/www/html/lab/agent.sh <<'AGENT'
+          #!/bin/bash
+          NAME=$1; shift; OPTS=" $* "
+          B=http://10.0.1.105/lab
+          hostnamectl set-hostname "$NAME"
+          grep -q "# lab hosts" /etc/hosts || curl -fsS $B/hosts >> /etc/hosts
+          case $(uname -m) in x86_64) GOARCH=amd64 ;; aarch64) GOARCH=arm64 ;; esac
+
+          if command -v dnf >/dev/null; then
+            systemctl disable --now firewalld 2>/dev/null
+            dnf -y install tar unzip curl epel-release dnf-plugins-core
+            dnf -y install https://s3.${AWS::Region}.amazonaws.com/amazon-ssm-${AWS::Region}/latest/linux_amd64/amazon-ssm-agent.rpm
+            systemctl enable --now amazon-ssm-agent
+            printf '[grafana]\nname=grafana\nbaseurl=https://rpm.grafana.com\nrepo_gpgcheck=1\nenabled=1\ngpgcheck=1\ngpgkey=https://rpm.grafana.com/gpg.key\n' > /etc/yum.repos.d/grafana.repo
+            dnf -y install alloy
+            ALLOYENV=/etc/sysconfig/alloy
+            if [[ $OPTS == *" docker "* ]]; then
+              dnf config-manager --add-repo https://download.docker.com/linux/rhel/docker-ce.repo
+              dnf -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin
+            fi
+            if [[ $OPTS == *" podman "* ]]; then
+              dnf -y install podman prometheus-podman-exporter
+              echo 'PODMAN_EXPORTER_OPTS="--collector.enable-all --collector.enhance-metrics --web.listen-address=:9882"' > /etc/sysconfig/prometheus-podman-exporter
+              systemctl enable --now podman.socket prometheus-podman-exporter
+            fi
+          else
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update && apt-get install -y gpg curl unzip
+            mkdir -p /etc/apt/keyrings
+            curl -fsSL https://apt.grafana.com/gpg.key | gpg --dearmor --yes -o /etc/apt/keyrings/grafana.gpg
+            echo "deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stable main" > /etc/apt/sources.list.d/grafana.list
+            apt-get update && apt-get install -y alloy
+            ALLOYENV=/etc/default/alloy
+            [[ $OPTS == *" docker "* ]] && apt-get install -y docker.io docker-compose-v2
+          fi
+          [[ $OPTS == *" docker "* ]] && systemctl enable --now docker
+
+          # lab user mcropsey with the stack's EC2 key pair
+          if ! id mcropsey >/dev/null 2>&1; then
+            useradd -m -s /bin/bash mcropsey
+            install -d -m 700 -o mcropsey -g mcropsey /home/mcropsey/.ssh
+            cat /home/rocky/.ssh/authorized_keys /home/ubuntu/.ssh/authorized_keys 2>/dev/null > /home/mcropsey/.ssh/authorized_keys
+            chown mcropsey: /home/mcropsey/.ssh/authorized_keys; chmod 600 /home/mcropsey/.ssh/authorized_keys
+            echo 'mcropsey ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-mcropsey
+          fi
+          [[ $OPTS == *" docker "* ]] && usermod -aG docker mcropsey
+
+          # AWS CLI v2 (lab-overlay uses it)
+          if [ ! -x /usr/local/bin/aws ]; then
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o /tmp/awscli.zip
+            unzip -qo /tmp/awscli.zip -d /tmp && /tmp/aws/install
+          fi
+
+          # node_exporter :9100
+          NE=${NodeExporterVersion}
+          curl -fsSL https://github.com/prometheus/node_exporter/releases/download/v$NE/node_exporter-$NE.linux-$GOARCH.tar.gz | tar xz -C /tmp
+          install -m 755 /tmp/node_exporter-$NE.linux-$GOARCH/node_exporter /usr/local/bin/node_exporter
+          id node_exporter >/dev/null 2>&1 || useradd -r -M -s /sbin/nologin node_exporter
+          printf '[Unit]\nDescription=Prometheus node_exporter\nAfter=network-online.target\n[Service]\nUser=node_exporter\nExecStart=/usr/local/bin/node_exporter\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/node_exporter.service
+          restorecon /usr/local/bin/node_exporter 2>/dev/null
+
+          # Alloy: load every *.alloy in /etc/alloy (not the package's config.alloy), run as root
+          curl -fsS $B/common.alloy -o /etc/alloy/common.alloy
+          [[ $OPTS == *" docker "* ]] && curl -fsS $B/docker.alloy -o /etc/alloy/docker.alloy
+          [ -f /etc/alloy/config.alloy ] && mv /etc/alloy/config.alloy /etc/alloy/config.alloy.pkg-default
+          sed -i 's|^CONFIG_FILE=.*|CONFIG_FILE="/etc/alloy"|' $ALLOYENV
+          mkdir -p /etc/systemd/system/alloy.service.d
+          printf '[Service]\nUser=root\nGroup=root\n' > /etc/systemd/system/alloy.service.d/10-lab.conf
+          systemctl daemon-reload
+          systemctl enable --now node_exporter
+          systemctl enable alloy && systemctl restart alloy
+
+          # cAdvisor :8081 on Docker hosts
+          if [[ $OPTS == *" docker "* ]]; then
+            docker run -d --name cadvisor --restart unless-stopped --privileged --network host \
+              -v /:/rootfs:ro -v /sys:/sys:ro -v /dev/disk:/dev/disk:ro -v /var/run:/var/run:ro -v /var/lib/docker:/var/lib/docker:ro \
+              ghcr.io/google/cadvisor:v0.60.6 --port=8081 --docker_only=true --housekeeping_interval=15s \
+              --store_container_labels=false --whitelisted_container_labels=com.docker.compose.project,com.docker.compose.service
+          fi
+
+          # overlay hook: s3://<bucket>/<hostname>/ -> /opt/lab/overlay, then run bootstrap.sh
+          cat > /usr/local/sbin/lab-overlay <<EOF
+          #!/bin/bash
+          mkdir -p /opt/lab/overlay
+          /usr/local/bin/aws s3 sync --no-progress s3://${OverlayBucket}/$NAME/ /opt/lab/overlay/ || exit 0
+          [ -f /opt/lab/overlay/bootstrap.sh ] && bash /opt/lab/overlay/bootstrap.sh
+          EOF
+          chmod 755 /usr/local/sbin/lab-overlay
+          AGENT
+
+          cat > /var/www/html/lab/common.alloy <<'EOF'
+          // Ships the systemd journal (+ Podman container stdout) and auditd to Loki on
+          // hv-rocky-linux-1. Every stream gets host=<hostname>, matching Prometheus.
+          loki.write "lab" {
+            endpoint {
+              url = "http://10.0.1.98:3100/loki/api/v1/push"
+            }
+            external_labels = {host = constants.hostname}
+          }
+
+          loki.relabel "journal" {
+            forward_to = []
+            rule {
+              target_label = "job"
+              replacement  = "journal"
+            }
+            rule {
+              source_labels = ["__journal__systemd_unit"]
+              target_label  = "unit"
+            }
+            rule {
+              source_labels = ["__journal__systemd_unit"]
+              regex         = "libpod-conmon-.*\\.scope"
+              target_label  = "unit"
+              replacement   = "podman-container"
+            }
+            rule {
+              source_labels = ["__journal__systemd_unit"]
+              regex         = "[0-9a-f]{64}(-[0-9a-f]+)?\\.(service|timer|scope)"
+              target_label  = "unit"
+              replacement   = "podman-healthcheck"
+            }
+            rule {
+              source_labels = ["__journal__systemd_unit"]
+              regex         = "session-[0-9a-z]+\\.scope"
+              target_label  = "unit"
+              replacement   = "session.scope"
+            }
+            rule {
+              source_labels = ["__journal_priority_keyword"]
+              target_label  = "level"
+            }
+            rule {
+              source_labels = ["__journal_container_name"]
+              target_label  = "container"
+            }
+            rule {
+              source_labels = ["container"]
+              regex         = ".+"
+              target_label  = "level"
+              replacement   = ""
+            }
+            rule {
+              source_labels = ["__journal_syslog_identifier"]
+              target_label  = "service_name"
+            }
+            rule {
+              source_labels = ["unit"]
+              regex         = "(.+)"
+              target_label  = "service_name"
+            }
+            rule {
+              source_labels = ["container"]
+              regex         = "(.+)"
+              target_label  = "service_name"
+            }
+          }
+
+          loki.source.journal "journal" {
+            max_age       = "12h"
+            relabel_rules = loki.relabel.journal.rules
+            forward_to    = [loki.write.lab.receiver]
+          }
+
+          local.file_match "audit" {
+            path_targets = [{"__path__" = "/var/log/audit/audit.log", "job" = "audit", "service_name" = "auditd"}]
+          }
+
+          loki.source.file "audit" {
+            targets       = local.file_match.audit.targets
+            tail_from_end = true
+            forward_to    = [loki.write.lab.receiver]
+          }
+          EOF
+
+          cat > /var/www/html/lab/docker.alloy <<'EOF'
+          // Docker hosts only: json-file logs via the Docker API.
+          discovery.docker "local" {
+            host = "unix:///var/run/docker.sock"
+          }
+
+          discovery.relabel "docker" {
+            targets = []
+            rule {
+              source_labels = ["__meta_docker_container_name"]
+              regex         = "/(.*)"
+              target_label  = "container"
+            }
+            rule {
+              source_labels = ["__meta_docker_container_name"]
+              regex         = "/(.*)"
+              target_label  = "service_name"
+            }
+            rule {
+              source_labels = ["__meta_docker_container_log_stream"]
+              target_label  = "stream"
+            }
+          }
+
+          loki.source.docker "docker" {
+            host          = "unix:///var/run/docker.sock"
+            targets       = discovery.docker.local.targets
+            relabel_rules = discovery.relabel.docker.rules
+            labels        = {job = "docker"}
+            forward_to    = [loki.write.lab.receiver]
+          }
+          EOF
+
+          restorecon -R /var/www/html
+          systemctl enable --now httpd
+
+          # NFS exports (same paths as home)
+          mkdir -p /exports/data /exports/docs /home/guests
+          chmod 1777 /exports/data
+          cat > /etc/exports <<'EOF'
+          /exports/data     10.0.1.0/24(rw,sync,no_subtree_check)
+          /exports/docs     10.0.1.0/24(ro,sync,no_subtree_check)
+          /home/guests      10.0.1.0/24(rw,sync,no_subtree_check,no_root_squash)
+          EOF
+          systemctl enable --now nfs-server && exportfs -ra
+
+          # dnsmasq: lab names from /etc/hosts, everything else to the VPC resolver
+          cat > /etc/dnsmasq.d/lab.conf <<'EOF'
+          no-resolv
+          server=169.254.169.253
+          domain=${LabDomain}
+          local=/${LabDomain}/
+          expand-hosts
+          EOF
+          systemctl enable --now dnsmasq
+
+          # chrony as the lab NTP server
+          echo 'allow 10.0.0.0/16' >> /etc/chrony.conf
+          systemctl enable --now chronyd && systemctl restart chronyd
+
+          bash /var/www/html/lab/agent.sh utility.${LabDomain}
+          lab-overlay
+
+  # ================================================================ hv-rocky-linux-1 (.98) monitoring
+  RockyLinux1:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref RockyAmiId
+      InstanceType: !Ref LargeType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.98
+      SecurityGroupIds: [!Ref LabSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 70, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: hv-rocky-linux-1}, {Key: lab-role, Value: "monitoring + traffic-gen"}]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+          set -x
+          until curl -fsS http://10.0.1.105/lab/agent.sh -o /root/agent.sh; do sleep 15; done
+          bash /root/agent.sh hv-rocky-linux-1 docker
+
+          M=/opt/monitoring
+          mkdir -p $M/prometheus/{config,rules,data,secrets} $M/loki/{config,rules,data} \
+                   $M/grafana/{provisioning/datasources,provisioning/dashboards,data,dashboards} \
+                   $M/alertmanager/{config,data}
+
+          cat > $M/prometheus/config/prometheus.yml <<'EOF'
+          global:
+            scrape_interval: 30s
+            scrape_timeout: 10s
+            evaluation_interval: 30s
+            external_labels:
+              lab: aws
+          alerting:
+            alertmanagers:
+              - static_configs:
+                  - targets: ["localhost:9093"]
+          rule_files:
+            - /etc/prometheus/rules/*.yml
+          scrape_configs:
+            - job_name: prometheus
+              static_configs: [{targets: ["localhost:9090"], labels: {host: hv-rocky-linux-1}}]
+            - job_name: alertmanager
+              static_configs: [{targets: ["localhost:9093"], labels: {host: hv-rocky-linux-1}}]
+            - job_name: loki
+              static_configs: [{targets: ["localhost:3100"], labels: {host: hv-rocky-linux-1}}]
+            - job_name: node
+              static_configs:
+                - {targets: ["10.0.1.98:9100"],  labels: {host: hv-rocky-linux-1, role: "monitoring + traffic-gen"}}
+                - {targets: ["10.0.1.99:9100"],  labels: {host: hv-rocky-linux-2, role: "k3s"}}
+                - {targets: ["10.0.1.100:9100"], labels: {host: hv-rocky-linux-3, role: "gateway + CI"}}
+                - {targets: ["10.0.1.101:9100"], labels: {host: hv-rocky-linux-4, role: "crAPI vuln lab"}}
+                - {targets: ["10.0.1.102:9100"], labels: {host: hv-rocky-linux-5, role: "MCP + AI sim"}}
+                - {targets: ["10.0.1.103:9100"], labels: {host: hv-rocky-linux-6, role: "general purpose"}}
+                - {targets: ["10.0.1.104:9100"], labels: {host: hv-rocky-linux-7, role: "general purpose"}}
+                - {targets: ["10.0.1.105:9100"], labels: {host: utility.${LabDomain}, role: "utility services (dns/nfs/ntp)"}}
+                - {targets: ["10.0.1.85:9100"],  labels: {host: rasp5, role: "control node (rasp5)"}}
+                - {targets: ["10.0.1.75:9100"],  labels: {host: rk1, role: "microk8s node (rk1)"}}
+                - {targets: ["10.0.1.76:9100"],  labels: {host: rk2, role: "microk8s node (rk2)"}}
+                - {targets: ["10.0.1.77:9100"],  labels: {host: rk3, role: "microk8s node (rk3)"}}
+                - {targets: ["10.0.1.78:9100"],  labels: {host: rk4, role: "microk8s node (rk4)"}}
+            - job_name: cadvisor
+              static_configs:
+                - {targets: ["10.0.1.98:8081"],  labels: {host: hv-rocky-linux-1}}
+                - {targets: ["10.0.1.100:8081"], labels: {host: hv-rocky-linux-3}}
+                - {targets: ["10.0.1.101:8081"], labels: {host: hv-rocky-linux-4}}
+              metric_relabel_configs:
+                - source_labels: [__name__, name]
+                  regex: "container_.+;"
+                  action: drop
+            - job_name: podman
+              static_configs:
+                - {targets: ["10.0.1.100:9882"], labels: {host: hv-rocky-linux-3}}
+                - {targets: ["10.0.1.102:9882"], labels: {host: hv-rocky-linux-5}}
+                - {targets: ["10.0.1.104:9882"], labels: {host: hv-rocky-linux-7}}
+          EOF
+
+          cat > $M/loki/config/loki.yml <<'EOF'
+          auth_enabled: false
+          server:
+            http_listen_port: 3100
+          common:
+            instance_addr: 127.0.0.1
+            path_prefix: /loki
+            replication_factor: 1
+            ring: {kvstore: {store: inmemory}}
+            storage:
+              filesystem: {chunks_directory: /loki/chunks, rules_directory: /loki/rules}
+          schema_config:
+            configs:
+              - {from: "2024-01-01", store: tsdb, object_store: filesystem, schema: v13, index: {prefix: index_, period: 24h}}
+          limits_config:
+            retention_period: 720h
+            allow_structured_metadata: true
+          compactor:
+            working_directory: /loki/compactor
+            retention_enabled: true
+            delete_request_store: filesystem
+          EOF
+
+          cat > $M/alertmanager/config/alertmanager.yml <<'EOF'
+          route:
+            receiver: blackhole
+          receivers:
+            - name: blackhole
+          EOF
+
+          cat > $M/grafana/provisioning/datasources/lab.yml <<'EOF'
+          apiVersion: 1
+          datasources:
+            - {name: Prometheus, uid: prometheus, type: prometheus, url: "http://10.0.1.98:9090", access: proxy, isDefault: true}
+            - {name: Loki, uid: loki, type: loki, url: "http://10.0.1.98:3100", access: proxy}
+          EOF
+          cat > $M/grafana/provisioning/dashboards/lab.yml <<'EOF'
+          apiVersion: 1
+          providers:
+            - name: lab
+              type: file
+              updateIntervalSeconds: 30
+              allowUiUpdates: false
+              options: {path: /var/lib/grafana/dashboards, foldersFromFilesStructure: true}
+          EOF
+
+          chown -R 65534:65534 $M/prometheus $M/alertmanager
+          chown -R 10001:10001 $M/loki
+          chown -R 472:0 $M/grafana
+
+          docker run -d --name prometheus --restart unless-stopped -p 9090:9090 \
+            -v $M/prometheus/data:/prometheus:Z -v $M/prometheus/config:/etc/prometheus/config:Z \
+            -v $M/prometheus/rules:/etc/prometheus/rules:Z -v $M/prometheus/secrets:/etc/prometheus/secrets:Z \
+            prom/prometheus:v3.14.0 --config.file=/etc/prometheus/config/prometheus.yml --storage.tsdb.path=/prometheus \
+            --storage.tsdb.retention.time=30d --web.listen-address=0.0.0.0:9090 --web.enable-lifecycle \
+            --web.enable-admin-api --web.enable-remote-write-receiver
+          docker run -d --name loki --restart unless-stopped -p 3100:3100 \
+            -v $M/loki/data:/loki:Z -v $M/loki/config:/etc/loki/config:Z -v $M/loki/rules:/etc/loki/rules:Z \
+            grafana/loki:3.7.8 -config.file=/etc/loki/config/loki.yml
+          docker run -d --name alertmanager --restart unless-stopped -p 9093:9093 \
+            -v $M/alertmanager/data:/alertmanager:Z -v $M/alertmanager/config:/etc/alertmanager/config:Z \
+            prom/alertmanager:v0.34.1 --config.file=/etc/alertmanager/config/alertmanager.yml \
+            --storage.path=/alertmanager --web.listen-address=0.0.0.0:9093 --cluster.listen-address=
+          # Grafana starts at admin/admin and forces a password change on first login
+          docker run -d --name grafana --restart unless-stopped -p 3000:3000 \
+            -e GF_USERS_DEFAULT_THEME=dark \
+            -v $M/grafana/provisioning:/etc/grafana/provisioning:Z -v $M/grafana/data:/var/lib/grafana:Z \
+            -v $M/grafana/dashboards:/var/lib/grafana/dashboards:Z \
+            grafana/grafana:13.2.2
+          lab-overlay
+
+  # ================================================================ hv-rocky-linux-2 (.99) k3s
+  RockyLinux2:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref RockyAmiId
+      InstanceType: !Ref SmallType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.99
+      SecurityGroupIds: [!Ref LabSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 70, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: hv-rocky-linux-2}, {Key: lab-role, Value: k3s}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+          set -x
+          until curl -fsS http://10.0.1.105/lab/agent.sh -o /root/agent.sh; do sleep 15; done
+          bash /root/agent.sh hv-rocky-linux-2
+
+          curl -sfL https://get.k3s.io | INSTALL_K3S_CHANNEL=stable sh -
+          K=/usr/local/bin/kubectl
+          until $K get nodes 2>/dev/null | grep -q ' Ready'; do sleep 10; done
+          cat > /root/lab-apps.yaml <<'EOF'
+          apiVersion: v1
+          kind: Namespace
+          metadata: {name: juiceshop}
+          ---
+          apiVersion: v1
+          kind: Namespace
+          metadata: {name: vampi}
+          ---
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata: {name: nginx, namespace: default}
+          spec:
+            selector: {matchLabels: {app: nginx}}
+            template:
+              metadata: {labels: {app: nginx}}
+              spec: {containers: [{name: nginx, image: nginx, ports: [{containerPort: 80}]}]}
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata: {name: nginx, namespace: default}
+          spec: {type: NodePort, selector: {app: nginx}, ports: [{port: 80, nodePort: 30453}]}
+          ---
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata: {name: juice-shop, namespace: juiceshop}
+          spec:
+            selector: {matchLabels: {app: juice-shop}}
+            template:
+              metadata: {labels: {app: juice-shop}}
+              spec: {containers: [{name: juice-shop, image: "bkimminich/juice-shop:latest", ports: [{containerPort: 3000}]}]}
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata: {name: juice-shop, namespace: juiceshop}
+          spec: {type: NodePort, selector: {app: juice-shop}, ports: [{port: 3000, nodePort: 30300}]}
+          ---
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata: {name: vampi, namespace: vampi}
+          spec:
+            selector: {matchLabels: {app: vampi}}
+            template:
+              metadata: {labels: {app: vampi}}
+              spec: {containers: [{name: vampi, image: "erev0s/vampi:latest", ports: [{containerPort: 5000}]}]}
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata: {name: vampi, namespace: vampi}
+          spec: {type: NodePort, selector: {app: vampi}, ports: [{port: 5000, nodePort: 30500}]}
+          EOF
+          $K apply -f /root/lab-apps.yaml
+          lab-overlay
+
+  # ================================================================ hv-rocky-linux-3 (.100) gateway + CI
+  RockyLinux3:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref RockyAmiId
+      InstanceType: !Ref LargeType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.100
+      SecurityGroupIds: [!Ref LabSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 70, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: hv-rocky-linux-3}, {Key: lab-role, Value: "gateway + CI"}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+          set -x
+          until curl -fsS http://10.0.1.105/lab/agent.sh -o /root/agent.sh; do sleep 15; done
+          bash /root/agent.sh hv-rocky-linux-3 docker podman
+
+          # Jenkins (Docker-in-Docker layout from the Jenkins docs) - :8080 / :50000
+          docker network create jenkins
+          docker run -d --name jenkins-docker --restart unless-stopped --privileged \
+            --network jenkins --network-alias docker -e DOCKER_TLS_CERTDIR=/certs \
+            -v jenkins-docker-certs:/certs/client -v jenkins-data:/var/jenkins_home -p 2376:2376 \
+            docker:dind --storage-driver overlay2
+          docker run -d --name jenkins --restart unless-stopped --network jenkins \
+            -e DOCKER_HOST=tcp://docker:2376 -e DOCKER_CERT_PATH=/certs/client -e DOCKER_TLS_VERIFY=1 \
+            -v jenkins-data:/var/jenkins_home -v jenkins-docker-certs:/certs/client:ro \
+            -p 8080:8080 -p 50000:50000 jenkins/jenkins:lts-jdk21
+
+          # Kong 3.6 DB-less in root podman - proxy :80, admin :8001
+          mkdir -p /etc/kong
+          cat > /etc/kong/kong.yml <<'EOF'
+          _format_version: "3.0"
+          services:
+            - name: crapi
+              url: http://10.0.1.101:8888
+              routes: [{name: crapi, paths: [/crapi]}]
+            - name: juice-shop
+              url: http://10.0.1.101:3000
+              routes: [{name: juice-shop, paths: [/juice]}]
+            - name: vampi
+              url: http://10.0.1.99:30500
+              routes: [{name: vampi, paths: [/vampi]}]
+          EOF
+          podman run -d --name kong --restart always -p 80:8000 -p 8001:8001 \
+            -e KONG_DATABASE=off -e KONG_DECLARATIVE_CONFIG=/etc/kong/kong.yml \
+            -e KONG_PROXY_LISTEN=0.0.0.0:8000 -e KONG_ADMIN_LISTEN=0.0.0.0:8001 \
+            -v /etc/kong:/etc/kong:Z docker.io/library/kong:3.6
+          podman generate systemd --new --name kong > /etc/systemd/system/container-kong.service
+          systemctl daemon-reload && systemctl enable container-kong
+          lab-overlay
+
+  # ================================================================ hv-rocky-linux-4 (.101) vuln lab
+  RockyLinux4:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref RockyAmiId
+      InstanceType: !Ref VulnLabType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.101
+      SecurityGroupIds: [!Ref LabSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 70, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: hv-rocky-linux-4}, {Key: lab-role, Value: "crAPI vuln lab"}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+          set -x
+          until curl -fsS http://10.0.1.105/lab/agent.sh -o /root/agent.sh; do sleep 15; done
+          bash /root/agent.sh hv-rocky-linux-4 docker
+
+          # OWASP crAPI - web :8888/:8443 (+30080/30443), mailhog :8025, chatbot :5500
+          mkdir -p /opt/crapi && cd /opt/crapi
+          curl -fsSL -o docker-compose.yml https://raw.githubusercontent.com/OWASP/crAPI/main/deploy/docker/docker-compose.yml
+          LISTEN_IP=0.0.0.0 docker compose -f docker-compose.yml --compatibility up -d
+          cd /
+
+          docker run -d --name juice-shop --restart unless-stopped -p 3000:3000 bkimminich/juice-shop:latest
+          docker run -d --name dvga --restart unless-stopped -p 5013:5013 -e WEB_HOST=0.0.0.0 dolevf/dvga:latest
+          docker run -d --name searxng --restart unless-stopped -p 8080:8080 searxng/searxng:latest
+          docker run -d --name chromadb --restart unless-stopped -v chroma-data:/data chromadb/chroma:latest
+
+          # LiteLLM :4000 + its Postgres. Master key is generated here: /opt/litellm/.env
+          mkdir -p /opt/litellm
+          if [ ! -f /opt/litellm/.env ]; then
+            DBPW=$(openssl rand -hex 16)
+            printf 'POSTGRES_PASSWORD=%s\nLITELLM_MASTER_KEY=sk-%s\nDATABASE_URL=postgresql://postgres:%s@litellm-db:5432/litellm\n' \
+              "$DBPW" "$(openssl rand -hex 24)" "$DBPW" > /opt/litellm/.env
+            chmod 600 /opt/litellm/.env
+          fi
+          docker network create litellm
+          docker run -d --name litellm-db --restart unless-stopped --network litellm --env-file /opt/litellm/.env \
+            -e POSTGRES_DB=litellm -v litellm-db:/var/lib/postgresql/data postgres:16.15
+          docker run -d --name litellm --restart unless-stopped --network litellm --env-file /opt/litellm/.env \
+            -p 4000:4000 ghcr.io/berriai/litellm:v1.104.0 --port 4000
+          lab-overlay
+
+  # ================================================================ hv-rocky-linux-5 (.102) MCP + AI sim
+  RockyLinux5:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref RockyAmiId
+      InstanceType: !Ref SmallType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.102
+      SecurityGroupIds: [!Ref LabSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 70, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: hv-rocky-linux-5}, {Key: lab-role, Value: "MCP + AI sim"}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+          set -x
+          until curl -fsS http://10.0.1.105/lab/agent.sh -o /root/agent.sh; do sleep 15; done
+          bash /root/agent.sh hv-rocky-linux-5 podman
+          # vampi-mcp, crapi-mcp, noname-mcp and ai-sim are custom - they come from the overlay
+          dnf -y install python3 python3-pip git
+          lab-overlay
+
+  # ================================================================ hv-rocky-linux-6/7 (.103/.104) general purpose
+  RockyLinux6:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref RockyAmiId
+      InstanceType: !Ref SmallType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.103
+      SecurityGroupIds: [!Ref LabSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 70, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: hv-rocky-linux-6}, {Key: lab-role, Value: "general purpose"}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+          set -x
+          until curl -fsS http://10.0.1.105/lab/agent.sh -o /root/agent.sh; do sleep 15; done
+          bash /root/agent.sh hv-rocky-linux-6
+          lab-overlay
+  RockyLinux7:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref RockyAmiId
+      InstanceType: !Ref SmallType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.104
+      SecurityGroupIds: [!Ref LabSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 70, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: hv-rocky-linux-7}, {Key: lab-role, Value: "general purpose"}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+          set -x
+          until curl -fsS http://10.0.1.105/lab/agent.sh -o /root/agent.sh; do sleep 15; done
+          bash /root/agent.sh hv-rocky-linux-7 podman
+          dnf -y install nfs-utils
+          lab-overlay
+
+  # ================================================================ rasp5 (.85)
+  Rasp5:
+    Type: AWS::EC2::Instance
+    Condition: Pis
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref UbuntuArmAmiId
+      InstanceType: !Ref ArmType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.85
+      SecurityGroupIds: [!Ref LabSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 120, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: rasp5}, {Key: lab-role, Value: "control node (rasp5)"}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+          set -x
+          until curl -fsS http://10.0.1.105/lab/agent.sh -o /root/agent.sh; do sleep 15; done
+          bash /root/agent.sh rasp5 docker
+          DEBIAN_FRONTEND=noninteractive apt-get install -y apache2 atop glances
+          systemctl enable --now apache2 atop
+          # glances web UI :61208
+          printf '[Unit]\nDescription=Glances web\nAfter=network-online.target\n[Service]\nExecStart=/usr/bin/glances -w -B 0.0.0.0\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/glances.service
+          systemctl daemon-reload && systemctl enable --now glances
+          # Twingate connector is deliberately not started: reusing the home connector's
+          # tokens would hijack it. Add a new connector's tokens via the overlay if wanted.
+          lab-overlay
+
+  # ================================================================ rk1-rk4 (.75-.78) microk8s HA
+  # Join tokens: 30 hex chars from the stack id + a 2-digit node suffix (32 total).
+  Rk1:
+    Type: AWS::EC2::Instance
+    Condition: Pis
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref UbuntuArmAmiId
+      InstanceType: !Ref ArmType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.75
+      SecurityGroupIds: [!Ref LabSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 60, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: rk1}, {Key: lab-role, Value: "microk8s node (rk1)"}]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+            set -x
+            until curl -fsS http://10.0.1.105/lab/agent.sh -o /root/agent.sh; do sleep 15; done
+            bash /root/agent.sh rk1
+            snap install microk8s --classic --channel=1.29/stable
+            usermod -aG microk8s mcropsey
+            microk8s status --wait-ready
+            T=${Token}
+            for n in 02 03 04; do microk8s add-node --token "$(echo $T | cut -c1-30)$n" --token-ttl 7200; done
+            microk8s enable ingress
+            # wait (up to ~40 min) for rk2-rk4, then deploy VAmPI as a DaemonSet like at home
+            for i in $(seq 1 240); do [ "$(microk8s kubectl get nodes --no-headers | grep -c ' Ready')" -ge 4 ] && break; sleep 10; done
+            cat > /root/vampi.yaml <<'EOF'
+            apiVersion: v1
+            kind: Namespace
+            metadata: {name: vampi}
+            ---
+            apiVersion: apps/v1
+            kind: DaemonSet
+            metadata: {name: vampi, namespace: vampi}
+            spec:
+              selector: {matchLabels: {app: vampi}}
+              template:
+                metadata: {labels: {app: vampi}}
+                spec: {containers: [{name: vampi, image: "erev0s/vampi:latest", ports: [{name: http, containerPort: 5000}]}]}
+            ---
+            apiVersion: v1
+            kind: Service
+            metadata: {name: vampi, namespace: vampi}
+            spec: {selector: {app: vampi}, ports: [{port: 80, targetPort: 5000}]}
+            ---
+            apiVersion: networking.k8s.io/v1
+            kind: Ingress
+            metadata: {name: vampi, namespace: vampi}
+            spec:
+              ingressClassName: public
+              rules: [{http: {paths: [{path: /, pathType: Prefix, backend: {service: {name: vampi, port: {number: 80}}}}]}}]
+            EOF
+            microk8s kubectl apply -f /root/vampi.yaml
+            lab-overlay
+          - Token: !Join ["", !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]
+  Rk2:
+    Type: AWS::EC2::Instance
+    Condition: Pis
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref UbuntuArmAmiId
+      InstanceType: !Ref ArmType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.76
+      SecurityGroupIds: [!Ref LabSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 60, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: rk2}, {Key: lab-role, Value: "microk8s node (rk2)"}]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+            set -x
+            until curl -fsS http://10.0.1.105/lab/agent.sh -o /root/agent.sh; do sleep 15; done
+            bash /root/agent.sh rk2
+            snap install microk8s --classic --channel=1.29/stable
+            usermod -aG microk8s mcropsey
+            microk8s status --wait-ready
+            until microk8s join "10.0.1.75:25000/$(echo ${Token} | cut -c1-30)02"; do sleep 30; done
+            lab-overlay
+          - Token: !Join ["", !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]
+  Rk3:
+    Type: AWS::EC2::Instance
+    Condition: Pis
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref UbuntuArmAmiId
+      InstanceType: !Ref ArmType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.77
+      SecurityGroupIds: [!Ref LabSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 60, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: rk3}, {Key: lab-role, Value: "microk8s node (rk3)"}]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+            set -x
+            until curl -fsS http://10.0.1.105/lab/agent.sh -o /root/agent.sh; do sleep 15; done
+            bash /root/agent.sh rk3
+            snap install microk8s --classic --channel=1.29/stable
+            usermod -aG microk8s mcropsey
+            microk8s status --wait-ready
+            until microk8s join "10.0.1.75:25000/$(echo ${Token} | cut -c1-30)03"; do sleep 30; done
+            lab-overlay
+          - Token: !Join ["", !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]
+  Rk4:
+    Type: AWS::EC2::Instance
+    Condition: Pis
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref UbuntuArmAmiId
+      InstanceType: !Ref ArmType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.78
+      SecurityGroupIds: [!Ref LabSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 60, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: rk4}, {Key: lab-role, Value: "microk8s node (rk4)"}]
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+            set -x
+            until curl -fsS http://10.0.1.105/lab/agent.sh -o /root/agent.sh; do sleep 15; done
+            bash /root/agent.sh rk4
+            snap install microk8s --classic --channel=1.29/stable
+            usermod -aG microk8s mcropsey
+            microk8s status --wait-ready
+            until microk8s join "10.0.1.75:25000/$(echo ${Token} | cut -c1-30)04"; do sleep 30; done
+            lab-overlay
+          - Token: !Join ["", !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]
+
+
+  # ================================================================ Windows RDP jump box (.10)
+  # The single way in: RDP here from AdminCidr, then browse/SSH to everything by lab name.
+  # Administrator password:  aws ec2 get-password-data --instance-id <id> --priv-launch-key <key.pem>
+  # Copy your key pair's .pem onto it (RDP drive/clipboard) to SSH as mcropsey@<host>.
+  JumpBox:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref WindowsAmiId
+      InstanceType: !Ref WindowsType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref LabSubnet
+      PrivateIpAddress: 10.0.1.10
+      SecurityGroupIds: [!Ref LabSg, !Ref RdpSg]
+      IamInstanceProfile: !Ref LabProfile
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 80, VolumeType: gp3}}]
+      Tags: [{Key: Name, Value: jumpbox}, {Key: lab-role, Value: "RDP jump box"}]
+      UserData:
+        Fn::Base64: !Sub |
+          <powershell>
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          # bare names (grafana host etc.) resolve via the private zone
+          Set-DnsClientGlobalSetting -SuffixSearchList @('${LabDomain}')
+          Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0 -ErrorAction SilentlyContinue
+
+          $links = @'
+          <!doctype html><html><head><meta charset="utf-8"><title>Lab links</title>
+          <style>body{font:15px Segoe UI,sans-serif;margin:2em;max-width:60em}td{padding:.25em 1em}h2{margin-top:1.5em}</style></head><body>
+          <h1>AWS lab</h1>
+          <h2>Monitoring - hv-rocky-linux-1</h2><table>
+          <tr><td><a href="http://hv-rocky-linux-1:3000">Grafana</a></td><td>admin/admin, change on first login</td></tr>
+          <tr><td><a href="http://hv-rocky-linux-1:9090/targets">Prometheus targets</a></td></tr>
+          <tr><td><a href="http://hv-rocky-linux-1:9093">Alertmanager</a></td></tr></table>
+          <h2>k3s - hv-rocky-linux-2</h2><table>
+          <tr><td><a href="http://hv-rocky-linux-2:30300">juice-shop</a></td></tr>
+          <tr><td><a href="http://hv-rocky-linux-2:30500">VAmPI</a></td></tr>
+          <tr><td><a href="http://hv-rocky-linux-2:30453">nginx</a></td></tr></table>
+          <h2>Gateway + CI - hv-rocky-linux-3</h2><table>
+          <tr><td><a href="http://hv-rocky-linux-3:8080">Jenkins</a></td><td>sudo docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword</td></tr>
+          <tr><td><a href="http://hv-rocky-linux-3/">Kong proxy</a></td><td>/crapi /juice /vampi</td></tr>
+          <tr><td><a href="http://hv-rocky-linux-3:8001">Kong admin API</a></td></tr></table>
+          <h2>Vuln lab - hv-rocky-linux-4</h2><table>
+          <tr><td><a href="http://hv-rocky-linux-4:8888">crAPI</a></td><td><a href="https://hv-rocky-linux-4:8443">https</a></td></tr>
+          <tr><td><a href="http://hv-rocky-linux-4:8025">crAPI MailHog</a></td></tr>
+          <tr><td><a href="http://hv-rocky-linux-4:3000">juice-shop</a></td></tr>
+          <tr><td><a href="http://hv-rocky-linux-4:5013">DVGA</a></td></tr>
+          <tr><td><a href="http://hv-rocky-linux-4:8080">SearXNG</a></td></tr>
+          <tr><td><a href="http://hv-rocky-linux-4:4000/ui">LiteLLM</a></td><td>master key in /opt/litellm/.env</td></tr></table>
+          <h2>Pis</h2><table>
+          <tr><td><a href="http://rasp5/">rasp5 apache</a></td><td><a href="http://rasp5:61208">glances</a></td></tr>
+          <tr><td><a href="http://rk1/">VAmPI on microk8s</a></td><td>rk1-rk4</td></tr></table>
+          <h2>Utility</h2><table>
+          <tr><td><a href="http://utility/lab/">utility http</a></td><td>NFS: utility:/exports/data, /exports/docs, /home/guests</td></tr></table>
+          <h2>SSH</h2><p>From PowerShell: <code>ssh -i C:\path\key.pem mcropsey@hv-rocky-linux-1</code> (any host above; also rk1-rk4, utility)</p>
+          </body></html>
+          '@
+          Set-Content -Path 'C:\Users\Public\Desktop\Lab links.html' -Value $links -Encoding UTF8
+          Rename-Computer -NewName JUMPBOX -Force -Restart
+          </powershell>
+
+Outputs:
+  Rdp:
+    Description: The only inbound path into the lab
+    Value: !Sub "mstsc /v:${JumpBox.PublicIp}  - user Administrator; 'Lab links.html' is on the desktop"
+  RdpPassword:
+    Value: !Sub "aws ec2 get-password-data --instance-id ${JumpBox} --priv-launch-key <key.pem>"
+  OverlayBucket:
+    Description: Per-host custom bits go in s3://<this>/<hostname>/ (bootstrap.sh runs at first boot; rerun with sudo lab-overlay)
+    Value: !Ref OverlayBucket
+  ShellWithoutRdp:
+    Description: SSM Session Manager works on every Linux host without opening any port
+    Value: !Sub "aws ssm start-session --target ${RockyLinux1}"
