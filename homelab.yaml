@@ -795,7 +795,7 @@ Resources:
           cd /
 
           docker run -d --name juice-shop --restart unless-stopped -p 3000:3000 bkimminich/juice-shop:latest
-          docker run -d --name dvga --restart unless-stopped -p 5013:5013 -e WEB_HOST=0.0.0.0 dolevf/dvga:latest
+          docker run -d --name dvga --restart unless-stopped --memory 768m --memory-swap 768m -p 5013:5013 -e WEB_HOST=0.0.0.0 dolevf/dvga:latest
           docker run -d --name searxng --restart unless-stopped -p 8080:8080 searxng/searxng:latest
           docker run -d --name chromadb --restart unless-stopped -v chroma-data:/data chromadb/chroma:latest
 
